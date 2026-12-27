@@ -1,4 +1,4 @@
-# exif-triage-scrubber
+# Exif-Triage-Scrubber
 
 Local-only DFIR image triage utility built with Streamlit, Pillow, piexif, and Tesseract/pytesseract. Uploaded bytes stay in memory (`BytesIO`) with no external API calls or temporary files written to disk.
 
