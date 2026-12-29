@@ -11,7 +11,11 @@ enable_ocr = st.checkbox("Run local OCR + IOC extraction (requires Tesseract)")
 
 if uploaded:
     raw = uploaded.getvalue()
-    report = inspect_image(raw)
+    try:
+        report = inspect_image(raw)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
 
     st.subheader("Integrity & File Summary")
     st.json(
@@ -39,16 +43,29 @@ if uploaded:
             st.text_area("Extracted Text", text, height=140)
             st.json(extract_iocs(text))
 
-    st.subheader("Sanitize")
+    st.subheader("Sanitize & Verify")
     try:
         clean_bytes, mime = scrub_image(raw)
+        clean_report = inspect_image(clean_bytes)
         ext = "jpg" if mime == "image/jpeg" else "png"
+
         st.download_button(
             label="Scrub & Download Clean Copy",
             data=clean_bytes,
             file_name=f"scrubbed_{uploaded.name.rsplit('.', 1)[0]}.{ext}",
             mime=mime,
         )
+        st.caption(f"Original SHA-256: `{report['sha256']}`")
         st.caption(f"Clean SHA-256: `{sha256_bytes(clean_bytes)}`")
+
+        with st.expander("Verification Report (Cleaned Output)"):
+            st.json(
+                {
+                    "sha256_clean": clean_report["sha256"],
+                    "size": clean_report["size"],
+                    "gps": clean_report["gps"],
+                    "exif_tags_remaining": len(clean_report.get("exif") or {}),
+                }
+            )
     except ValueError as exc:
-        st.info(str(exc))
+        st.error(str(exc))
