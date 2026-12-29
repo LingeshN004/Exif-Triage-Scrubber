@@ -1,115 +1,140 @@
 import hashlib
 from io import BytesIO
-from typing import Any
-import piexif
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
+
+Image.MAX_IMAGE_PIXELS = 50_000_000
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def detect_magic(data: bytes) -> str:
-    if data.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+def detect_magic(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
-    if data.startswith(b"%PDF-"):
-        return "pdf"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
     return "unknown"
 
 
-def _rational_to_float(val: Any) -> float:
-    if isinstance(val, tuple) and len(val) == 2 and val[1]:
-        return float(val[0]) / float(val[1])
+def sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _extract_exif_dict(im: Image.Image) -> dict:
+    exif = im.getexif()
+    if not exif:
+        return {}
+    tags = {ExifTags.TAGS.get(k, str(k)): v for k, v in exif.items()}
+    return {k: str(v) for k, v in tags.items() if k != "GPSInfo"}
+
+
+def _rational_to_float(val) -> float:
+    if isinstance(val, tuple) and len(val) == 2:
+        num, den = val
+        return float(num) / float(den) if den else 0.0
+    if hasattr(val, "numerator") and hasattr(val, "denominator"):
+        return float(val.numerator) / float(val.denominator) if val.denominator else 0.0
     return float(val)
 
 
-def _gps_to_decimal(gps: dict[str, Any]) -> tuple[float, float] | None:
+def _gps_to_decimal(gps_ifd: dict) -> tuple[float, float] | None:
+    lat = gps_ifd.get(2)
+    lat_ref = gps_ifd.get(1)
+    lon = gps_ifd.get(4)
+    lon_ref = gps_ifd.get(3)
+    if not (lat and lat_ref and lon and lon_ref):
+        return None
     try:
-        lat_raw = gps["GPSLatitude"]
-        lat_ref = gps["GPSLatitudeRef"]
-        lon_raw = gps["GPSLongitude"]
-        lon_ref = gps["GPSLongitudeRef"]
-
-        lat = (
-            _rational_to_float(lat_raw[0])
-            + _rational_to_float(lat_raw[1]) / 60.0
-            + _rational_to_float(lat_raw[2]) / 3600.0
+        lat_deg = (
+            _rational_to_float(lat[0])
+            + _rational_to_float(lat[1]) / 60.0
+            + _rational_to_float(lat[2]) / 3600.0
         )
-        lon = (
-            _rational_to_float(lon_raw[0])
-            + _rational_to_float(lon_raw[1]) / 60.0
-            + _rational_to_float(lon_raw[2]) / 3600.0
+        lon_deg = (
+            _rational_to_float(lon[0])
+            + _rational_to_float(lon[1]) / 60.0
+            + _rational_to_float(lon[2]) / 3600.0
         )
-        if str(lat_ref).upper() in ("S", "B'S'"):
-            lat = -lat
-        if str(lon_ref).upper() in ("W", "B'W'"):
-            lon = -lon
-        return round(lat, 6), round(lon, 6)
+        if str(lat_ref).upper() == "S":
+            lat_deg = -lat_deg
+        if str(lon_ref).upper() == "W":
+            lon_deg = -lon_deg
+        return round(lat_deg, 6), round(lon_deg, 6)
     except Exception:
         return None
 
 
-def inspect_image(data: bytes) -> dict[str, Any]:
-    magic = detect_magic(data)
-    info: dict[str, Any] = {
-        "sha256": sha256_bytes(data),
-        "size_bytes": len(data),
+def inspect_image(raw: bytes) -> dict:
+    magic = detect_magic(raw)
+    digest = sha256_bytes(raw)
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            im.load()
+            size = im.size
+            exif = _extract_exif_dict(im)
+            gps = None
+            map_url = None
+            try:
+                gps_ifd = im.getexif().get_ifd(ExifTags.IFD.GPSInfo)
+                if gps_ifd:
+                    gps = {
+                        ExifTags.GPSTAGS.get(k, str(k)): str(v)
+                        for k, v in gps_ifd.items()
+                    }
+                    coords = _gps_to_decimal(gps_ifd)
+                    if coords:
+                        lat_deg, lon_deg = coords
+                        map_url = f"https://www.openstreetmap.org/?mlat={lat_deg}&mlon={lon_deg}#map=16/{lat_deg}/{lon_deg}"
+            except Exception:
+                gps = None
+                map_url = None
+    except Image.DecompressionBombError as exc:
+        raise ValueError(
+            f"Image exceeds safe pixel limit ({Image.MAX_IMAGE_PIXELS:,} px)."
+        ) from exc
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("Corrupt or unreadable image file.") from exc
+
+    return {
+        "sha256": digest,
         "magic": magic,
-        "format": None,
-        "size": None,
-        "exif": {},
-        "gps": None,
-        "map_url": None,
+        "size": size,
+        "gps": gps,
+        "map_url": map_url,
+        "exif": exif,
     }
-    if magic not in ("jpeg", "png"):
-        return info
-
-    with Image.open(BytesIO(data)) as im:
-        info["format"] = im.format
-        info["size"] = {"width": im.width, "height": im.height}
-        raw_exif = im.getexif()
-        tags = {ExifTags.TAGS.get(k, str(k)): v for k, v in raw_exif.items()}
-
-        gps_ifd = raw_exif.get_ifd(ExifTags.IFD.GPSInfo) if hasattr(raw_exif, "get_ifd") else {}
-        gps_named = {ExifTags.GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
-
-        safe_exif = {
-            k: (v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v))
-            for k, v in tags.items()
-            if k != "GPSInfo"
-        }
-        info["exif"] = safe_exif
-
-        coords = _gps_to_decimal(gps_named)
-        if coords:
-            lat, lon = coords
-            info["gps"] = {"lat": lat, "lon": lon}
-            info["map_url"] = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}"
-
-    return info
 
 
-def scrub_image(data: bytes) -> tuple[bytes, str]:
-    magic = detect_magic(data)
-    if magic == "jpeg":
-        try:
-            clean = piexif.remove(data)
-            return clean, "image/jpeg"
-        except Exception:
-            pass
-        with Image.open(BytesIO(data)) as im:
+def scrub_image(raw: bytes) -> tuple[bytes, str]:
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            im.load()
+            fmt = (im.format or "").upper()
+            icc_profile = im.info.get("icc_profile")
+
+            im = ImageOps.exif_transpose(im)
+
+            if im.mode in ("P", "LA"):
+                im = im.convert("RGBA")
+
+            clean_im = im.copy()
+
             out = BytesIO()
-            im.convert("RGB").save(out, format="JPEG", quality=92)
-            return out.getvalue(), "image/jpeg"
-
-    if magic == "png":
-        with Image.open(BytesIO(data)) as im:
-            clean_im = Image.new(im.mode, im.size)
-            clean_im.putdata(list(im.getdata()))
-            out = BytesIO()
-            clean_im.save(out, format="PNG")
-            return out.getvalue(), "image/png"
-
-    raise ValueError("Unsupported format for scrubbing; use JPEG or PNG.")
+            if fmt == "JPEG":
+                if clean_im.mode in ("RGBA", "LA", "P"):
+                    clean_im = clean_im.convert("RGB")
+                save_kwargs = {"format": "JPEG", "quality": 95}
+                if icc_profile:
+                    save_kwargs["icc_profile"] = icc_profile
+                clean_im.save(out, **save_kwargs)
+                return out.getvalue(), "image/jpeg"
+            if fmt == "PNG":
+                save_kwargs = {"format": "PNG"}
+                if icc_profile:
+                    save_kwargs["icc_profile"] = icc_profile
+                clean_im.save(out, **save_kwargs)
+                return out.getvalue(), "image/png"
+            raise ValueError(f"Unsupported format: {fmt or 'unknown'}")
+    except Image.DecompressionBombError as exc:
+        raise ValueError(
+            f"Image exceeds safe pixel limit ({Image.MAX_IMAGE_PIXELS:,} px)."
+        ) from exc
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("Cannot scrub corrupt or unreadable image file.") from exc

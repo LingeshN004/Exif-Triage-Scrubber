@@ -5,7 +5,9 @@ import pytesseract
 
 URL_RE = re.compile(r"(?:https?://)?[a-z0-9.-]+\.[a-z]{2,}(?:/[^\s<>\"']*)?", re.I)
 UPI_RE = re.compile(r"\b[a-z0-9._-]+@[a-z]{2,}\b", re.I)
-PHONE_RE = re.compile(r"(?:\+91[\-\s]?)?[6-9]\d{9}\b")
+PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}(?!\d)"
+)
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff")
 
 
@@ -43,5 +45,10 @@ def extract_iocs(text: str) -> dict[str, list[str]]:
 
     urls = sorted(set(filtered_urls))
     upis = sorted({u.lower() for u in UPI_RE.findall(text) if not u.lower().endswith((".com", ".in", ".org", ".net"))})
-    phones = sorted({re.sub(r"\D", "", p)[-10:] for p in PHONE_RE.findall(text)})
+    phones = sorted({
+        re.sub(r"\D", "", p)[-10:]
+        for p in PHONE_RE.findall(text)
+        if len(re.sub(r"\D", "", p)) in (10, 11, 12, 13)
+    })
     return {"urls_defanged": urls, "upi_ids": upis, "phones": phones}
+
